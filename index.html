@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111111">
-<title>AI-Aréna Web v1.14.0</title>
+<title>AI-Aréna Web v1.15.0</title>
 <style>
 :root{--bg:#1b1d1f;--bar:#111;--panel:#262a2d;--head:#33383c;--fg:#e8efe0;--mut:#9aa5ab;--acc:#4fc3f7;--ok:#2e7d32;--err:#ef5350;--line:#3d4348;--echo:#81d4fa;--code:#15181a;--in:#202325}
 :root[data-theme=light]{--bg:#eceff1;--bar:#fff;--panel:#fff;--head:#e3e8eb;--fg:#15191c;--mut:#5d6b73;--acc:#0b6bb5;--ok:#2e7d32;--err:#c62828;--line:#cfd6db;--echo:#0055cc;--code:#f1f4f6;--in:#fafafa}
@@ -139,7 +139,7 @@ dialog::backdrop{background:#0008}
 </head>
 <body>
 <header class="bar">
-  <div class="brand">⚔️ AI-Aréna <small>Web v1.14.0</small></div>
+  <div class="brand">⚔️ AI-Aréna <small>Web v1.15.0</small></div>
   <div class="bar-btns">
     <button id="bExp" title="Mentés szövegfájlba">⬇</button>
     <button id="bLoad" title="Mentett beszélgetés (txt) betöltése – minden bekapcsolt AI megkapja a teljes szöveget, és folytathatod a témát">📂</button>
@@ -164,6 +164,7 @@ dialog::backdrop{background:#0008}
     <div class="brow">
       <div class="tools">
         <button id="bAtt" class="ic" title="Kép / PDF / szövegfájl csatolása">📎</button>
+        <button id="bVid" class="ic" type="button" title="Videó csatolása – a Gemini és a Meta látja, a többi AI a hangjának átiratát kapja">🎬</button>
         <button id="bWeb" class="ic" type="button" title="Webes keresés (a küldéskor minden AI-nál)">🌐</button>
         <button id="bMode" class="modebtn" type="button"></button>
         <button id="bTeach" class="ic" type="button">🎓</button>
@@ -518,7 +519,7 @@ function viewHtml(view) {
   return view.map(v => {
     switch (v.role) {
       case 'user': return '<div class="msg user">👤 ' + esc(v.text).replace(/\n/g, '<br>') + (v.files && v.files.length ? '<div class="fl">📎 ' + esc(v.files.join(', ')) + '</div>' : '') + '</div>';
-      case 'wait': return '<div class="wait"><span class="dots"></span> gondolkodik…</div>';
+      case 'wait': return '<div class="wait"><span class="dots"></span> ' + (v.text ? esc(v.text) : 'gondolkodik…') + '</div>';
       case 'ai':   return '<div class="msg ai md">' + md(v.text) + '</div><div class="meta">' + esc(v.meta || '') + '</div>' +
         (v.sources && v.sources.length ? '<div class="src">🌐 Források:<ol>' + v.sources.map(x => '<li><a href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer">' + esc(x.title) + '</a></li>').join('') + '</ol></div>' : '');
       case 'prog': {
@@ -705,14 +706,153 @@ async function addFiles(list) {
 }
 function renderAtts() {
   $('atts').innerHTML = attachments.map((a, i) =>
-    '<div class="att">' + (a.kind === 'image' ? '<img alt="" src="' + a.thumb + '">' : '<b>' + (a.kind === 'pdf' ? 'PDF' : 'TXT') + '</b>') +
-    '<span>' + esc(a.name) + '</span><button type="button" data-i="' + i + '" title="Eltávolítás">×</button></div>').join('');
+    '<div class="att">' + (a.kind === 'image' || (a.kind === 'video' && a.thumb) ? '<img alt="" src="' + a.thumb + '">' : '<b>' + (a.kind === 'pdf' ? 'PDF' : a.kind === 'video' ? '🎬' : 'TXT') + '</b>') +
+    '<span>' + (a.kind === 'video' && a.thumb ? '🎬 ' : '') + esc(a.name) + (a.kind === 'video' ? ' · ' + fmtDur(a.dur) + ' · ' + fmtMB(a.size) : '') + '</span><button type="button" data-i="' + i + '" title="Eltávolítás">×</button></div>').join('');
 }
 $('atts').addEventListener('click', e => {
   const b = e.target.closest('button[data-i]'); if (!b) return;
   attachments.splice(+b.dataset.i, 1); renderAtts();
 });
 $('bAtt').addEventListener('click', () => $('file').click());
+
+/* ============ Videó csatolása (v1.15.0, csak az APK-ban) ============
+   A videó a telefonon marad: a natív rész (ArenaPlugin.java) olvassa és tölti fel darabonként, a felület csak egy azonosítót kap.
+   Gemini és Meta: a videót magát kapják (Files API). GPT, Claude, Grok, Perplexity: videót nem fogadnak,
+   ezért a hangjának gépi átiratát kapják (egyszer készül, OpenAI gpt-transcribe), ezt a válasz alatt jelezzük. */
+const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;   // a Meta felső határa 1 GB (a Geminié 2 GB)
+const VIDEO_LONG_MIN = 5;                     // ennél hosszabb videónál rákérdez
+const VIDEO_TOK_PER_SEC = 300;                // Gemini: kb. 300 token / mp (1 képkocka/mp + hang) – csak becslés a figyelmeztetéshez
+const TRANSCRIBE_MODEL = 'gpt-transcribe', TRANSCRIBE_USD_MIN = 0.0045;
+const fmtDur = ms => { const x = Math.round((ms || 0) / 1000); return Math.floor(x / 60) + ':' + String(x % 60).padStart(2, '0'); };
+const fmtMB = b => { const m = (b || 0) / 1048576; return (m >= 10 ? String(Math.round(m)) : m.toFixed(1).replace('.', ',')) + ' MB'; };
+const vidsOf = t => (t.files || []).filter(f => f.kind === 'video');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+$('bVid').addEventListener('click', async () => {
+  const N = window.ArenaNative;
+  if (!N) { toast('A videó csatolása csak az Androidos AI-Aréna appban működik.'); return; }
+  if (attachments.some(a => a.kind === 'video')) { toast('Egy kérdéshez egy videó csatolható.'); return; }
+  if (attachments.length >= MAX_FILES) { toast('Legfeljebb ' + MAX_FILES + ' fájl csatolható.'); return; }
+  let r;
+  try { r = await N.pickVideo(); } catch (e) { toast('A videó nem nyitható meg: ' + ((e && e.message) || e)); return; }
+  if (!r || r.cancelled || !r.id) return;
+  if (r.size > MAX_VIDEO_BYTES) { toast((r.name || 'A videó') + ': túl nagy (' + fmtMB(r.size) + ', legfeljebb 1 GB).', 7000); return; }
+  const min = (r.durationMs || 0) / 60000;
+  if (min > VIDEO_LONG_MIN) {
+    const kt = Math.round(min * 60 * VIDEO_TOK_PER_SEC / 1000);
+    if (!confirm('Hosszú videó: ' + fmtDur(r.durationMs) + ' perc, ' + fmtMB(r.size) + '.\n\nA Gemini és a Meta kb. ' + kt + ' ezer tokenként számolja, a feltöltés is eltart egy ideig. Csatoljam?')) return;
+  }
+  attachments.push({ kind: 'video', id: r.id, name: r.name || 'video.mp4', mime: r.mime || 'video/mp4', size: r.size || 0, dur: r.durationMs || 0, thumb: r.thumb || '' });
+  renderAtts();
+});
+
+/* A natív feltöltés százalékos jelzése az érintett ablakok "gondolkodik…" sorában */
+const vProg = {};
+if (window.ArenaNative && window.ArenaNative.addListener) {
+  try { Promise.resolve(window.ArenaNative.addListener('videoProgress', d => { const f = d && vProg[d.job]; if (f) f(d.pct); })).catch(() => {}); } catch (e) {}
+}
+function setWait(id, text) {
+  const w = getConvo(id).view.find(v => v.role === 'wait');
+  if (w && w.text !== text) { w.text = text || ''; paintBody(id); }
+}
+/* A Megszakítás (■) azonnal felszabadítja az ablakot; a natív feltöltés a háttérben még befejeződhet */
+function withAbort(p, signal) {
+  if (!signal) return p;
+  return new Promise((res, rej) => {
+    const on = () => rej(new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) { on(); return; }
+    signal.addEventListener('abort', on, { once: true });
+    p.then(v => { signal.removeEventListener('abort', on); res(v); }, e => { signal.removeEventListener('abort', on); rej(e); });
+  });
+}
+/* Egy kérdésen belül egy videót szolgáltatónként (és kulcsonként) csak egyszer töltünk fel, akárhány ablak kéri */
+function vjob(t, key, slotId, make) {
+  t.vjobs = t.vjobs || {};
+  let j = t.vjobs[key];
+  if (!j) {
+    j = t.vjobs[key] = { ids: new Set([slotId]), last: '' };
+    j.say = txt => { j.last = txt; j.ids.forEach(id => setWait(id, txt)); };
+    j.p = make(j);
+    j.p.catch(() => {});
+  } else { j.ids.add(slotId); if (j.last) setWait(slotId, j.last); }
+  return j;
+}
+const jobId = (p, v) => p + '_' + v.id + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+const geminiMime = m => (m === 'video/quicktime' ? 'video/mov' : m || 'video/mp4');
+async function geminiVideo(v, key, j) {
+  const job = jobId('g', v);
+  vProg[job] = pct => j.say('🎬 videó feltöltése a Geminihez… ' + pct + '%');
+  j.say('🎬 videó feltöltése a Geminihez…');
+  try {
+    const f = await window.ArenaNative.geminiUpload({ id: v.id, key, mime: geminiMime(v.mime), job });
+    let st = f.state || 'PROCESSING', n = 0;
+    while (st === 'PROCESSING' && n++ < 200) {          // a Gemini a feltöltés után feldolgozza a videót (kb. a hossza töredékéig tart)
+      j.say('🎬 a Gemini feldolgozza a videót…');
+      await sleep(3000);
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/' + f.name, { headers: { 'x-goog-api-key': key } });
+      if (!res.ok) throw await httpError(res);
+      const d = await res.json(); st = d.state || st; if (d.uri) f.uri = d.uri;
+    }
+    if (st === 'FAILED') throw new Error('A Gemini nem tudta feldolgozni a videót.');
+    if (st !== 'ACTIVE') throw new Error('A Gemini túl sokáig dolgozza fel a videót, próbáld újra később.');
+    return { uri: f.uri, mime: f.mimeType || geminiMime(v.mime) };
+  } finally { delete vProg[job]; }
+}
+const isMp4 = v => /mp4/i.test(v.mime || '') || /\.mp4$/i.test(v.name || '');
+async function metaVideo(v, key, j) {
+  const job = jobId('m', v);
+  vProg[job] = pct => j.say('🎬 videó feltöltése a Metához… ' + pct + '%');
+  j.say('🎬 videó feltöltése a Metához…');
+  try { return (await window.ArenaNative.metaUpload({ id: v.id, key, job })).id; }
+  finally { delete vProg[job]; }
+}
+async function gptTranscript(v, key, j, t) {
+  const job = jobId('t', v);
+  vProg[job] = pct => j.say('🎬 a videó hangjának átirata… ' + pct + '%');
+  j.say('🎬 a videó hangjának átirata…');
+  try {
+    const r = await window.ArenaNative.openaiTranscribe({ id: v.id, key, model: TRANSCRIBE_MODEL, job });
+    const txt = String((r && r.text) || '').trim();
+    j.cost = track('openai', TRANSCRIBE_MODEL, { cost: (v.dur || 0) / 60000 * TRANSCRIBE_USD_MIN });   // egyszer számolva, az OpenAI-egyenlegből
+    if (txt) { t.transcripts = t.transcripts || []; t.transcripts.push({ name: v.name, dur: v.dur, text: txt }); }
+    return Object.assign({}, r, { text: txt });
+  } finally { delete vProg[job]; }
+}
+/* A videót nem látó AI-k (GPT, Claude, Grok, Perplexity, és a Meta nem-MP4 videónál) a hang átiratát kapják.
+   Az átirat kérdésenként egyszer készül (OpenAI gpt-transcribe), utána mindegyik ugyanazt a szöveget kapja. */
+const TR_USERS = { openai: 1, anthropic: 1, xai: 1, perplexity: 1 };
+async function transcriptFor(slot, turn, signal) {
+  const vids = vidsOf(turn).filter(v => TR_USERS[slot.provider] || (slot.provider === 'meta' && !isMp4(v)));
+  if (!vids.length) return null;
+  const key = S.keys.openai;
+  let add = '';
+  const notes = [];
+  for (const v of vids) {
+    if (!key) {
+      add += '\n\n[A felhasználó csatolt egy videót (' + v.name + '), de nem kaptad meg, a tartalmát nem ismered.]';
+      notes.push('a videó átiratához OpenAI API-kulcs kell (⚙ Beállítások)');
+      continue;
+    }
+    const j = vjob(turn, 'tr|' + key + '|' + v.id, slot.id, jj => gptTranscript(v, key, jj, turn));
+    try {
+      const r = await withAbort(j.p, signal);
+      if (!r.text) {
+        add += '\n\n[A felhasználó csatolt egy videót (' + v.name + '), de ' + (r.noAudio ? 'nincs hangja' : 'a hangjában nincs érthető beszéd') + '. A videó képét nem látod.]';
+        notes.push(r.noAudio ? 'a videónak nincs hangsávja, átirat nem készült' : 'a videóban nincs érthető beszéd');
+      } else {
+        add += '\n\n--- A csatolt videó (' + v.name + ', ' + fmtDur(v.dur) + ') hangjának gépi átirata. A videó képét nem látod, csak ezt a szöveget. ---\n' + r.text;
+        let n = '🎬 a videó hangjának átiratát kapta (a képet nem látja)' + (r.parts > 1 ? ', ' + r.parts + ' részben' : '');
+        if (!j.noted) { j.noted = true; n += ' · átirat ' + (j.cost || ''); }   // az átirat ára egyszer, az első ablaknál látszik
+        notes.push(n);
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      add += '\n\n[A felhasználó csatolt egy videót (' + v.name + '), de az átirata nem sikerült, a tartalmát nem ismered.]';
+      notes.push('a videó átirata nem sikerült: ' + friendlyError(e));
+    }
+  }
+  setWait(slot.id, '');
+  return { add, note: notes.join(' · ') };
+}
 
 /* ============ Mentett beszélgetés betöltése: a teljes szöveg előzményként megy minden aktív AI-nak ============ */
 const LOAD_MAX = 400000;
@@ -773,6 +913,9 @@ const RESP_ONLY = /(^|-)pro($|-)|codex/;   // a -pro és -codex modellek csak a 
 
 async function callOpenAI(slot, hist, t, sys, signal) {
   const key = S.keys.openai; if (!key) throw new Error('Hiányzik az OpenAI API-kulcs (⚙ Beállítások).');
+  return callOpenAIText(slot, hist, t, sys, signal, key);
+}
+async function callOpenAIText(slot, hist, t, sys, signal, key) {
   if (t.search || RESP_ONLY.test(slot.model)) return openaiResponses(slot, hist, t, sys, signal, key);
   try { return await openaiChat(slot, hist, t, sys, signal, key); }
   catch (e) {
@@ -853,7 +996,14 @@ async function callAnthropic(slot, hist, t, sys, signal) {
 async function callGemini(slot, hist, t, sys, signal) {
   const key = S.keys.gemini; if (!key) throw new Error('Hiányzik a Gemini API-kulcs (⚙ Beállítások).');
   const model = slot.model.replace(/^models\//, '').replace(/^gemini\//, '');
-  const parts = [{ text: t.fullText }].concat(t.files.filter(f => f.kind === 'image' || f.kind === 'pdf').map(f => ({ inline_data: { mime_type: f.mime, data: f.b64 } })));
+  const vparts = [];
+  for (const v of vidsOf(t)) {                       // a videó a Files API-n megy (a kérésbe ágyazva csak 20 MB-ig lehetne)
+    const j = vjob(t, 'gemini|' + key + '|' + v.id, slot.id, jj => geminiVideo(v, key, jj));
+    const f = await withAbort(j.p, signal);
+    vparts.push({ file_data: { mime_type: f.mime, file_uri: f.uri } });
+  }
+  if (vparts.length) setWait(slot.id, '');
+  const parts = vparts.concat([{ text: t.fullText }], t.files.filter(f => f.kind === 'image' || f.kind === 'pdf').map(f => ({ inline_data: { mime_type: f.mime, data: f.b64 } })));
   const body = {
     system_instruction: { parts: [{ text: sys }] },
     contents: hist.map(h => ({ role: h.role === 'assistant' ? 'model' : 'user', parts: [{ text: h.text }] })).concat([{ role: 'user', parts }])
@@ -866,6 +1016,7 @@ async function callGemini(slot, hist, t, sys, signal) {
   const text = ((c.content && c.content.parts) || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
   const notes = [];
   if (c.finishReason && c.finishReason !== 'STOP') notes.push('befejezés oka: ' + c.finishReason);
+  if (vparts.length) notes.push('🎬 videót kapott');
   const gm = c.groundingMetadata || {};
   if (t.search) notes.push((gm.webSearchQueries || []).length ? searchNote(gm.webSearchQueries.length) : 'nem keresett a weben');
   const sources = cleanSources((gm.groundingChunks || []).map(g => g.web && { url: g.web.uri, title: g.web.title }).filter(Boolean));
@@ -876,7 +1027,7 @@ async function callGemini(slot, hist, t, sys, signal) {
 
 async function callMeta(slot, hist, t, sys, signal) {
   const key = S.keys.meta; if (!key) throw new Error('Hiányzik a Meta API-kulcs (⚙ Beállítások).');
-  if (t.search) return metaResponses(slot, hist, t, sys, signal, key);   // a webkeresés a Meta-nál csak a Responses API-n érhető el
+  if (t.search || vidsOf(t).length) return metaResponses(slot, hist, t, sys, signal, key);   // a webkeresés és a videó a Meta-nál csak a Responses API-n érhető el
   const imgs = t.files.filter(f => f.kind === 'image'), pdfs = t.files.filter(f => f.kind === 'pdf');
   let content = t.fullText;
   if (imgs.length) content = [{ type: 'text', text: t.fullText }].concat(imgs.map(f => ({ type: 'image_url', image_url: { url: 'data:' + f.mime + ';base64,' + f.b64 } })));
@@ -903,13 +1054,21 @@ async function callMeta(slot, hist, t, sys, signal) {
 
 async function metaResponses(slot, hist, t, sys, signal, key) {
   const imgs = t.files.filter(f => f.kind === 'image'), pdfs = t.files.filter(f => f.kind === 'pdf');
-  const parts = [{ type: 'input_text', text: t.fullText }].concat(imgs.map(f => ({ type: 'input_image', image_url: 'data:' + f.mime + ';base64,' + f.b64 })));
+  const vparts = [], vnotes = [];
+  for (const v of vidsOf(t)) {
+    if (!isMp4(v)) { vnotes.push('a Meta csak MP4 videót fogad, a videó helyett az átiratát kapta'); continue; }
+    const j = vjob(t, 'meta|' + key + '|' + v.id, slot.id, jj => metaVideo(v, key, jj));
+    vparts.push({ type: 'input_file', file_id: await withAbort(j.p, signal) });
+    vnotes.push('🎬 videót kapott');
+  }
+  if (vidsOf(t).length) setWait(slot.id, '');
+  const parts = vparts.concat([{ type: 'input_text', text: t.fullText }], imgs.map(f => ({ type: 'input_image', image_url: 'data:' + f.mime + ';base64,' + f.b64 })));
   const body = {
     model: slot.model, instructions: sys,
     input: hist.map(h => ({ role: h.role, content: h.text })).concat([{ role: 'user', content: parts }]),
-    tools: [{ type: 'web_search' }],
     max_output_tokens: Math.max(S.maxTokens || 4096, 8192)
   };
+  if (t.search) body.tools = [{ type: 'web_search' }];
   let res;
   try { res = await fetch('https://api.meta.ai/v1/responses', { method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }, body: JSON.stringify(body) }); }
   catch (e) {
@@ -923,8 +1082,9 @@ async function metaResponses(slot, hist, t, sys, signal, key) {
   const notes = [];
   if (d.status === 'incomplete') notes.push('félbeszakadt: ' + ((d.incomplete_details && d.incomplete_details.reason) || 'ismeretlen ok'));
   const nSearch = out.filter(o => o.type === 'web_search_call').length;
-  notes.push(nSearch ? searchNote(nSearch) : 'nem keresett a weben');
+  if (t.search) notes.push(nSearch ? searchNote(nSearch) : 'nem keresett a weben');
   if (pdfs.length) notes.push('a PDF-et a Meta-nak nem küldtem el');
+  notes.push(...vnotes);
   const sources = cleanSources(msgs.reduce((a, c) => a.concat(c.annotations || []), []).filter(an => an.type === 'url_citation'));
   return { text, usage: tokStr(u.input_tokens, u.output_tokens), tin: u.input_tokens, tout: u.output_tokens, note: notes.join(' · '), sources };
 }
@@ -989,7 +1149,7 @@ async function grokResponses(slot, hist, t, sys, signal, key) {
    search_results / citations mezőjéből vesszük. Kép és PDF küldését nem támogatja, ezért azt kihagyjuk. */
 async function callPerplexity(slot, hist, t, sys, signal) {
   const key = S.keys.perplexity; if (!key) throw new Error('Hiányzik a Perplexity API-kulcs (⚙ Beállítások).');
-  const skipped = t.files.filter(f => f.kind !== 'text');
+  const skipped = t.files.filter(f => f.kind !== 'text' && f.kind !== 'video');   // a videó helyett az átiratát kapja
   const body = { model: slot.model, messages: [{ role: 'system', content: sys }].concat(hist.map(h => ({ role: h.role, content: h.text })), [{ role: 'user', content: t.fullText }]) };
   const res = await fetch('https://api.perplexity.ai/chat/completions', { method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }, body: JSON.stringify(body) });
   if (!res.ok) throw await httpError(res);
@@ -1124,6 +1284,7 @@ function roundText(turn, act, hadSum) {
   out += '\n' + '='.repeat(70) + '\nDÁTUM: ' + stampNow() + ' · ' + MODE_ICON[S.mode] + ' ' + S.mode + ' · ' + TIERS[S.tier].icon + ' ' + TIERS[S.tier].label +
          (turn.search ? ' · 🌐 webes keresés' : '') + (S.teacher ? ' · 👩‍🏫 tanár mód' : '') + '\n' + '='.repeat(70) + '\n\nKÉRDÉS:\n' + turn.prompt + '\n';
   if (turn.names.length) out += '[Csatolva: ' + turn.names.join(', ') + ']\n';
+  (turn.transcripts || []).forEach(x => { out += '\n--- VIDEÓ ÁTIRATA: ' + x.name + ' (' + fmtDur(x.dur) + ') ---\n' + x.text + '\n'; });
   act.forEach(s => {
     const v = lastAnswer(s.id); if (!v) return;
     out += '\n--- ' + PROVIDERS[s.provider].label + (v.model ? ' (' + v.model + ')' : '') + ' ---\n' + (v.role === 'err' ? 'HIBA: ' : '') + v.text + '\n';
@@ -1134,6 +1295,19 @@ function roundText(turn, act, hadSum) {
     if (v) out += '\n--- ÖSSZEFOGLALÓ' + (v.model ? ' (' + v.model + ')' : '') + ' ---\n' + (v.role === 'err' ? 'HIBA: ' : '') + v.text + '\n';
   }
   return out;
+}
+/* A videó átirata külön fájlba is kerül (Letöltések/AI-Arena/Atirat_<videó neve>_<dátum_idő>.txt): így később
+   egy program (pl. a videógyűjtemény címkézője) egyenként is feldolgozhatja. */
+async function saveTranscripts(turn) {
+  const N = window.ArenaNative;
+  if (!N || !(turn.transcripts || []).length) return;
+  const n = new Date(), st = n.getFullYear() + '-' + two(n.getMonth() + 1) + '-' + two(n.getDate()) + '_' + two(n.getHours()) + '-' + two(n.getMinutes()) + '-' + two(n.getSeconds());
+  for (const x of turn.transcripts) {
+    const base = x.name.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || 'video';
+    const text = 'VIDEÓ: ' + x.name + '\nHOSSZ: ' + fmtDur(x.dur) + '\nÁTIRAT KÉSZÜLT: ' + stampNow() + ' (' + TRANSCRIBE_MODEL + ')\nKÉRDÉS: ' + turn.prompt + '\n\n' + x.text + '\n';
+    try { await N.saveText({ name: 'Atirat_' + base + '_' + st + '.txt', text }); }
+    catch (e) { toast('Az átirat mentése nem sikerült: ' + ((e && e.message) || e)); }
+  }
 }
 async function autoSave(turn, act, hadSum) {
   const N = window.ArenaNative;
@@ -1156,11 +1330,13 @@ async function runSlot(slot, turn) {
   const t0 = performance.now();
   let res = { ok: false };
   try {
-    const r = await PROVIDERS[slot.provider].call(eff, c.history, turn, sys, ctrl.signal);
+    const tr = await transcriptFor(eff, turn, ctrl.signal);   // v1.15.0: a videót nem látó AI-k a hang átiratát kapják
+    const r = await PROVIDERS[slot.provider].call(eff, c.history, tr ? Object.assign({}, turn, { fullText: turn.fullText + tr.add }) : turn, sys, ctrl.signal);
+    if (tr) { r.histAdd = tr.add; if (tr.note) r.note = tr.note + (r.note ? ' · ' + r.note : ''); }
     c.view = c.view.filter(v => v.role !== 'wait');
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
     c.view.push({ role: 'ai', model: eff.model, sources: r.sources || [], text: r.text || '(üres válasz)', meta: eff.model + ' · ' + r.usage + ' · ' + sec + ' mp · ' + track(slot.provider, eff.model, r) + (r.note ? ' · ' + r.note : '') });
-    c.history.push({ role: 'user', text: turn.prompt + turn.note }, { role: 'assistant', text: r.text });
+    c.history.push({ role: 'user', text: turn.prompt + turn.note + (r.histAdd || '') }, { role: 'assistant', text: r.text });
     res = { ok: true, label: PROVIDERS[slot.provider].label, model: eff.model, text: r.text || '' };
   } catch (e) {
     c.view = c.view.filter(v => v.role !== 'wait');
@@ -1206,11 +1382,12 @@ async function send() {
   const act = S.slots.filter(s => s.active && !skip.has(s.id));
   if (!act.length) { toast(S.slots.some(s => s.active) ? 'Minden AI ki van pipálva, jelölj ki legalább egyet.' : 'Nincs aktív ablak (⚙ Beállítások).'); return; }
   if (asking) return;
-  if (lockActive() && S.tier === 'strong') {
+  const hasVid = attachments.some(f => f.kind === 'video');   // v1.15.0: a videós kérdés olcsó modellnél is beleszámít a napi limitbe
+  if (lockActive() && (S.tier === 'strong' || hasVid)) {
     rollDay();
     if (usedUp()) {
       asking = true;
-      const ok = await askPin('Elfogyott a mai ' + S.lock.limit + ' erős kérdés. A PIN-nel még ' + S.lock.limit + ' kérdést oldasz fel.');
+      const ok = await askPin('Elfogyott a mai ' + S.lock.limit + ' erős / videós kérdés. A PIN-nel még ' + S.lock.limit + ' kérdést oldasz fel.');
       asking = false;
       if (!ok) return;
       S.usage.unlocks++;
@@ -1218,7 +1395,7 @@ async function send() {
     S.usage.n++; saveSettings();
   }
   const files = attachments.slice();
-  const prompt = text || 'Mit tartalmaz a csatolt fájl? Röviden foglald össze.';
+  const prompt = text || (files.some(f => f.kind === 'video') ? 'Mi látható és hallható a csatolt videóban? Röviden foglald össze.' : 'Mit tartalmaz a csatolt fájl? Röviden foglald össze.');
   const fullText = prompt + files.filter(f => f.kind === 'text').map(f => '\n\n--- ' + f.name + ' ---\n' + f.text).join('');
   const names = files.map(f => f.name);
   const turn = { prompt, fullText, files, names, search: !!S.search, note: names.length ? '\n[Csatolva: ' + names.join(', ') + ']' : '' };
@@ -1243,6 +1420,7 @@ async function send() {
   busy = false; setSendBtn();
   saveChat();                              // a beszélgetés a háttérbe kerülés után is megmarad
   await autoSave(turn, act, hadSum);       // a kör a havi gyűjtőfájl végére kerül
+  await saveTranscripts(turn);             // a videó átirata külön fájlba is
 }
 function updateModeBtn() {
   const b = $('bMode'); b.textContent = MODE_ICON[S.mode]; b.setAttribute('aria-label', 'Mód: ' + S.mode); b.className = 'modebtn ' + MODE_CLS[S.mode];
@@ -1450,7 +1628,7 @@ function openSettings() {
     '<label class="fld"><span>Rólam / egyéni utasítás (minden AI megkapja minden kérdésnél)</span><textarea id="about" rows="4" maxlength="2000" style="width:100%;background:var(--in);border:1px solid var(--line);border-radius:8px;padding:7px 9px;resize:vertical" placeholder="Pl.: Norbi vagyok, magyarul válaszolj, tömören és érthetően. Hobbi fejlesztő vagyok, Python és webes eszközök.">' + esc(draft.about || '') + '</textarea></label>' +
     '<label class="fld"><span>Claude max. válaszhossz (token)</span><input type="number" id="maxTok" min="256" max="64000" step="256" value="' + (+draft.maxTokens || 4096) + '"></label>' +
     '<h3>🔒 Gyerekzár</h3><p class="note">Az erős (💪) modellekkel naponta ennyi kérdést lehet feltenni, utána PIN kell, amivel újabb ennyi kérdés oldható fel. Ha van PIN, a ⚙ Beállítások is csak PIN-nel nyílik meg. Elfelejtett PIN-hez nincs visszaállítás: az oldal adatainak törlése megoldja, de a kulcsokat is törli. A védelem csak ebben a böngészőben él, a szolgáltatónál érdemes költséghatárt is beállítani.</p>' +
-    '<label class="fld"><span>Napi erős kérdések száma (0 = nincs limit)</span><input type="number" id="lim" min="0" max="999" step="1" value="' + (draft.lock.limit | 0) + '"></label>' +
+    '<label class="fld"><span>Napi erős és videós kérdések száma (0 = nincs limit)</span><input type="number" id="lim" min="0" max="999" step="1" value="' + (draft.lock.limit | 0) + '"></label>' +
     '<label class="fld"><span>Új PIN (4 számjegy; üresen hagyva marad a régi)</span><input type="password" id="newPin" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" placeholder="····"></label>' +
     '<p class="note" id="pinState"></p><p class="note" id="useInfo"></p>' +
     '<div class="inl"><button type="button" id="pinDel" class="danger">PIN törlése</button><button type="button" id="useReset">Mai számláló nullázása</button></div>' +
